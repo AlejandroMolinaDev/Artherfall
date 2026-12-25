@@ -70,7 +70,7 @@ Detalle por línea (build con `-g`): la Hadamard de 16 puntos del FDN no se dese
 | 9 | Spectral: ventana de análisis con índice módulo por muestra de la trama; FFT fallback de JUCE hace FFT compleja de tamaño n para entrada real | memoria / algoritmo | FFT distinta = redondeo distinto (no bit-exacto) | Baja |
 | 10 | Granular: recorre los 64 granos por muestra aunque haya pocos activos | ramas | ninguno si se conserva el orden de suma | Baja |
 | 11 | Denormales: `ScopedNoDenormals` cubre todo `processBlock`; `flushDenormal` (umbral 1e-15) además en lazos | — | quitarlo cambia el audio (< -200 dB) pero no es bit-exacto | No se toca |
-| 12 | `setLatencySamples` se llama desde el hilo de audio cuando cambia la latencia (Spectral añadido/quitado); en VST3 JUCE lo encamina con `AsyncUpdater` (lock + post de mensaje) | tiempo real | ninguno de audio, pero toca la interacción con el host | Pendiente (requiere decisión) |
+| 12 | `setLatencySamples` se llamaba desde el hilo de audio cuando cambia la latencia (Spectral añadido/quitado) y desde `reset()` (que VST3 puede llamar en tiempo real); notifica a los listeners bajo un lock y en VST3 encamina un mensaje | tiempo real | ninguno | **Resuelto** (ver §5) |
 
 Descartados por la regla de invarianza: saltarse filtros cuando su mezcla es 0 (color del core, HPF/LPF, bass mono,
 difusores bloom): su estado debe seguir corriendo para que activarlos no cambie el audio ni haga clic; aproximar
@@ -97,6 +97,13 @@ anterior.
 | O10 | MultiTap: constantes de paneo por trozo | — | — | escenario multitap -0.8 % | 2c64a8d |
 | O12 | Granular: solo granos activos (máscara de bits, mismo orden de suma) | — | -3.0 % | | 823e0a8 |
 
+**Tiempo real (hallazgo 12, aprobado por el usuario):** el hilo de audio ya no llama a `setLatencySamples`; solo
+publica la latencia deseada en un `std::atomic<int>` y un `juce::Timer` de 30 ms en el hilo de mensajes la comunica
+al host (`reportPendingLatency`). `prepareToPlay` (nunca en tiempo real) la reporta al momento. La compensación
+interna de la ruta seca sigue aplicándose en el mismo trozo de audio; solo el aviso al host llega ≤ 30 ms después.
+Null test 128/128 bit-exacto; test nuevo que comprueba que `processBlock` no notifica al host y el tic del hilo de
+mensajes sí; test de host (VST3 real) en verde.
+
 Descartados tras medir (revertidos): banco SoA para el crossover de InputStage (0.00 %: el compilador ya lo
 optimizaba); disposición intercalada de las 16 líneas del FDN (menos instrucciones pero 1 de 8 `double` útil por
 línea de caché en las lecturas: peor con shimmer).
@@ -120,10 +127,6 @@ reserva en `prepare`, los temporales son `std::array` en pila). Suite completa (
 
 ## 6. Pendiente
 
-- **Hallazgo 12 (tiempo real, requiere decisión):** `setLatencySamples` desde el hilo de audio cuando cambia la
-  latencia (añadir/quitar Spectral). En VST3, JUCE lo encamina con `AsyncUpdater` (lock interno + post de mensaje).
-  Solo ocurre en ese cambio de cadena (acción del usuario). Moverlo al hilo de mensajes cambiaría el momento en que
-  el host se entera; se deja para una decisión explícita.
 - **FFT de Spectral** (78 % del módulo): la FFT genérica de JUCE en Linux/Windows hace una FFT compleja de tamaño n
   para entrada real. Una FFT más rápida (empaquetar L+R en una compleja, pffft, IPP) cambia el redondeo: no es
   bit-exacta; habría que medir si queda < -120 dBFS (con la realimentación del shimmer espectral). En macOS JUCE ya

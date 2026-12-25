@@ -283,6 +283,7 @@ TEST_CASE ("Every quality mode processes a heavy chain cleanly", "[processor]")
         INFO ("quality " << quality);
         REQUIRE (finite);
         REQUIRE (peak <= 1.0f);
+        p.reportPendingLatency();                  // message-thread timer tick
         REQUIRE (p.getLatencySamples() == 4096);   // latency independent of quality
     }
 }

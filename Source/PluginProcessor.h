@@ -120,6 +120,11 @@ public:
     enum class RandomSection { Core, Chain, Modulation, Output };
     void randomize (RandomSection section, float intensity, std::uint32_t seed);
 
+    /** Message thread only: reports to the host the latency the audio thread
+        published (called by an internal 30 ms timer; tests may call it to
+        simulate a tick). Never called on the audio thread. */
+    void reportPendingLatency();
+
     /** Pops up to `max` mono samples of the wet signal for the spectrum
         analyser (GUI thread; lock-free single reader). */
     int readSpectrumSamples (float* dest, int max) noexcept;
@@ -206,8 +211,20 @@ private:
     std::array<dsp::DelayLine<float>, 2> dryDelay;
     int dryDelayCurrent = 0, dryDelayPrevious = 0;
     dsp::LinearSmoother<float> dryDelayFade;
-    int reportedLatency = 0;
     void updateLatency (int newLatency);
+
+    // Host latency reporting. setLatencySamples() notifies the host (listener
+    // lock, VST3 restartComponent / message post), so it must not run on the
+    // audio thread: the audio thread only publishes the wanted value and a
+    // message-thread timer reports it (prepareToPlay reports it directly).
+    std::atomic<int> latencyToReport { 0 };
+
+    struct LatencyReporter final : juce::Timer
+    {
+        explicit LatencyReporter (AetherfallProcessor& p) : owner (p) {}
+        void timerCallback() override { owner.reportPendingLatency(); }
+        AetherfallProcessor& owner;
+    };
 
     InputStage inputStage;
     OutputStage outputStage;
@@ -216,6 +233,8 @@ private:
 
     double currentSampleRate = 48000.0;
     int maxBlockSize = 512;
+
+    LatencyReporter latencyReporter { *this };   // last member: stopped before anything it reads goes away
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AetherfallProcessor)
 };

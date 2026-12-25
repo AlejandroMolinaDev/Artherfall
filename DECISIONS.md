@@ -263,7 +263,10 @@ Formato: fecha · decisión · motivo.
 - **Hallazgo:** los 16 buffers del FDN medían 2^n `double` cada uno; la misma posición de las 16 líneas caía en el
   mismo conjunto de la caché L1 (16 > 8 vías). Desplazar cada bloque una línea de caché redujo los fallos de L1
   un 28 % (ver `docs/PERF_AUDIT.md`).
-- **Pendiente de decisión del usuario:** `setLatencySamples` se llama desde el hilo de audio al añadir/quitar
-  Spectral (en VST3 JUCE usa un `AsyncUpdater`, con lock y post de mensaje). Se deja igual hasta que el usuario
-  decida.
+- **Decisión (aprobada por el usuario):** la latencia se reporta al host solo desde el hilo de mensajes. El hilo de
+  audio publica el valor en un atómico (`latencyToReport`) y un `juce::Timer` de 30 ms llama a `setLatencySamples`
+  (`reportPendingLatency`); `prepareToPlay` lo reporta de inmediato. Motivo: `setLatencySamples` notifica a los
+  listeners bajo un lock y en VST3 encamina `restartComponent` con un mensaje; además `reset()` puede llegar en el
+  hilo de audio (VST3 `setProcessing`). El valor reportado no cambia; el aviso llega ≤ 30 ms después del cambio de
+  cadena (acción del usuario). También elimina la carrera de datos sobre el entero de latencia de `AudioProcessor`.
 

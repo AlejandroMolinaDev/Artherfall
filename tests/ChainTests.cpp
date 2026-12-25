@@ -262,6 +262,7 @@ TEST_CASE ("Processor reports the Spectral latency and keeps dry and wet aligned
                     maxErr = std::max (maxErr, std::abs (buf.getSample (0, i) - input (block * 256 + i - 4096)));
         }
         INFO ("out mix " << outMix << " alignment error " << maxErr);
+        p.reportPendingLatency();   // message-thread timer tick
         REQUIRE (p.getLatencySamples() == 4096);
         REQUIRE (maxErr < 1.0e-3f);
     }
@@ -272,5 +273,56 @@ TEST_CASE ("Processor reports the Spectral latency and keeps dry and wet aligned
     juce::MidiBuffer midi;
     for (int block = 0; block < 20; ++block)
         p.processBlock (buf, midi);
+    REQUIRE (p.getLatencySamples() == 4096);   // the audio thread never reports it itself
+    p.reportPendingLatency();                  // message-thread timer tick
     REQUIRE (p.getLatencySamples() == 0);
+}
+
+TEST_CASE ("Latency changes are reported to the host from the message thread only", "[chain][processor][spectral]")
+{
+    AetherfallProcessor p;
+    p.setPlayConfigDetails (2, 2, 48000.0, 256);
+    p.prepareToPlay (48000.0, 256);
+    REQUIRE (p.getLatencySamples() == 0);
+
+    struct Listener final : juce::AudioProcessorListener
+    {
+        int latencyNotifications = 0;
+        void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
+        void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails& d) override
+        {
+            if (d.latencyChanged)
+                ++latencyNotifications;
+        }
+    } listener;
+    p.addListener (&listener);
+
+    auto order = chain::emptyOrder();
+    order[0] = ModuleType::Spectral;
+    p.setChainOrder (order);
+
+    juce::AudioBuffer<float> buf (2, 256);
+    juce::MidiBuffer midi;
+    for (int block = 0; block < 20; ++block)   // past the 10 ms reorder fade
+    {
+        buf.clear();
+        p.processBlock (buf, midi);
+    }
+
+    // processBlock applied the new latency internally (dry path) but did not
+    // notify the host (no listener lock / host call on the audio thread).
+    CHECK (listener.latencyNotifications == 0);
+    CHECK (p.getLatencySamples() == 0);
+
+    p.reportPendingLatency();   // message-thread timer tick
+    CHECK (listener.latencyNotifications == 1);
+    CHECK (p.getLatencySamples() == 4096);
+
+    p.reportPendingLatency();   // nothing new: no further notification
+    CHECK (listener.latencyNotifications == 1);
+
+    // prepareToPlay (never real-time) reports immediately.
+    p.prepareToPlay (48000.0, 256);
+    CHECK (p.getLatencySamples() == 4096);
+    p.removeListener (&listener);
 }

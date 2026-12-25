@@ -25,10 +25,15 @@ AetherfallProcessor::AetherfallProcessor()
 
     for (auto* p : getParameters())
         p->addListener (this);
+
+    // Latency changes are rare (Spectral added / removed); polling an atomic
+    // every 30 ms on the message thread costs nothing.
+    latencyReporter.startTimer (30);
 }
 
 AetherfallProcessor::~AetherfallProcessor()
 {
+    latencyReporter.stopTimer();
     for (auto* p : getParameters())
         p->removeListener (this);
     apvts.state.removeListener (this);
@@ -383,6 +388,10 @@ void AetherfallProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     dryDelayFade.prepare (currentSampleRate, 0.02);
 
     reset();
+
+    // prepareToPlay never runs on the real-time thread: report right away so
+    // the host knows the latency before processing starts.
+    setLatencySamples (latencyToReport.load (std::memory_order_acquire));
 }
 
 void AetherfallProcessor::updateLatency (int newLatency)
@@ -396,11 +405,16 @@ void AetherfallProcessor::updateLatency (int newLatency)
     dryDelayFade.setCurrentAndTarget (0.0f);
     dryDelayFade.setTarget (1.0f);
 
-    if (newLatency != reportedLatency)
-    {
-        reportedLatency = newLatency;
-        setLatencySamples (newLatency);
-    }
+    // Reported to the host from the message thread (reportPendingLatency).
+    latencyToReport.store (newLatency, std::memory_order_release);
+}
+
+void AetherfallProcessor::reportPendingLatency()
+{
+    // Message thread only.
+    const int wanted = latencyToReport.load (std::memory_order_acquire);
+    if (wanted != getLatencySamples())
+        setLatencySamples (wanted);
 }
 
 void AetherfallProcessor::releaseResources() {}
@@ -416,8 +430,9 @@ void AetherfallProcessor::reset()
     for (auto& d : dryDelay) d.reset();
     dryDelayCurrent = dryDelayPrevious = chain.getLatencySamples();
     dryDelayFade.setCurrentAndTarget (1.0f);
-    reportedLatency = dryDelayCurrent;
-    setLatencySamples (reportedLatency);
+    // reset() may be called on the audio thread (e.g. VST3 setProcessing), so
+    // the host is told from the message thread (or by prepareToPlay).
+    latencyToReport.store (dryDelayCurrent, std::memory_order_release);
 
     inputStage.reset();
     outputStage.reset();

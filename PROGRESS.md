@@ -201,7 +201,9 @@ asignaciones/locks/syscalls en el hilo de audio. Informe completo: `docs/PERF_AU
       trig compartida; **FDN16 en SoA con memoria por línea desplazada** (arregla conflictos de caché L1); MultiTap
       con constantes de paneo; Granular con máscara de granos activos. 2 experimentos revertidos por no mejorar.
 - [x] Resultado: instrucciones -19 % (solo core), -17 % (cadena típica), -15 % (preset con shimmer), -11 % (cadena
-      pesada); tiempo real de los 128 escenarios -18 %. `ctest` 104/104.
+      pesada); tiempo real de los 128 escenarios -18 %.
+- [x] Tiempo real: `setLatencySamples` ya no se llama desde el hilo de audio (atómico + timer de 30 ms en el hilo
+      de mensajes; `prepareToPlay` reporta directo). Test nuevo + test de host en verde. `ctest` 105/105.
 - Referencia del null test: se graba con el commit `7b07847` (arnés + DSP original) o con cualquier commit
   posterior (todos producen la misma salida). Las referencias viven fuera del repo (~310 MB).
 
@@ -212,9 +214,7 @@ asignaciones/locks/syscalls en el hilo de audio. Informe completo: `docs/PERF_AU
 1. **Usuario:** pasar la checklist "QA manual" del README en FL Studio (Windows/Mac) y otros DAWs; reportar lo que
    falle o suene mal (niveles de módulos, presets, colores del tanque).
 2. **Usuario:** si quiere binarios publicados: `git tag v0.1.0 && git push origin v0.1.0` (o pedírselo a Claude).
-3. **Usuario (decisión):** ¿mover `setLatencySamples` fuera del hilo de audio? (hallazgo 12 de `docs/PERF_AUDIT.md`;
-   hoy solo ocurre al añadir/quitar Spectral). Sin respuesta, se deja como está.
-4. **Siguiente sesión de Claude** (mejoras sugeridas, por orden de valor):
+3. **Siguiente sesión de Claude** (mejoras sugeridas, por orden de valor):
    - Optimización: pendientes de `docs/PERF_AUDIT.md` §6 (FFT más rápida para Spectral solo si el null test queda
      < -120 dBFS; difusores early/bloom en 2 carriles; micro-optimizaciones de Resonator/Drone/ModFX/Tape). Antes de
      tocar el DSP: grabar la referencia del null test con el commit actual y comparar tras cada cambio.
