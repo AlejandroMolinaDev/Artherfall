@@ -93,6 +93,22 @@ void StereoEngine::process (juce::AudioBuffer<float>& buffer, const ModContext& 
         const float sinP = sinCycles (ph);
         const float cosP = cosCycles (ph);
 
+        // Pan / orbit gains are the same for both paths: computed once.
+        const bool panOn = pd > 1.0e-4f, orbitOn = ob > 1.0e-4f;
+        float panA = 1.0f, panB = 1.0f, orbC = 1.0f, orbS = 0.0f;
+        if (panOn)   // equal-power balance, unity at the centre
+        {
+            const float theta = (float) (pi * 0.25) * (1.0f + pd * sinP);
+            panA = 1.41421356f * std::cos (theta);
+            panB = 1.41421356f * std::sin (theta);
+        }
+        if (orbitOn)   // rotate the (L, R) vector, up to +-90 degrees
+        {
+            const float ang = ob * (float) halfPi * cosP;
+            orbC = std::cos (ang);
+            orbS = std::sin (ang);
+        }
+
         // Width, Haas (right channel delayed up to 30 ms), auto-pan, orbit.
         auto spatialise = [&] (float& a, float& b, DelayLine<float>& haasLine)
         {
@@ -105,19 +121,16 @@ void StereoEngine::process (juce::AudioBuffer<float>& buffer, const ModContext& 
             if (h > 0.01f)
                 b = haasLine.tapLinear (h);
 
-            if (pd > 1.0e-4f)   // equal-power balance, unity at the centre
+            if (panOn)
             {
-                const float theta = (float) (pi * 0.25) * (1.0f + pd * sinP);
-                a *= 1.41421356f * std::cos (theta);
-                b *= 1.41421356f * std::sin (theta);
+                a *= panA;
+                b *= panB;
             }
 
-            if (ob > 1.0e-4f)   // rotate the (L, R) vector, up to +-90 degrees
+            if (orbitOn)
             {
-                const float ang = ob * (float) halfPi * cosP;
-                const float c = std::cos (ang), s2 = std::sin (ang);
-                const float na = a * c - b * s2;
-                b = a * s2 + b * c;
+                const float na = a * orbC - b * orbS;
+                b = a * orbS + b * orbC;
                 a = na;
             }
         };
