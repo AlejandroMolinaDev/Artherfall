@@ -74,16 +74,43 @@ void PitchTracker::analyse() noexcept
     const int w = n / 2;
     diff[0] = 1.0f;
     double running = 0.0;
-    for (int tau = 1; tau <= tauMax; ++tau)
+    const float* f = frame.data();
+    int lag = 1;
+
+    // Four lags at a time: four independent accumulators (each one keeps the
+    // exact summation order of the single-lag loop below, so the results are
+    // identical) let the additions overlap instead of waiting on each other.
+    for (; lag + 3 <= tauMax; lag += 4)
+    {
+        double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+        const float* g = f + lag;
+        for (int j = 0; j < w; ++j)
+        {
+            const float x = f[j];
+            const float e0 = x - g[j], e1 = x - g[j + 1], e2 = x - g[j + 2], e3 = x - g[j + 3];
+            d0 += (double) e0 * e0;
+            d1 += (double) e1 * e1;
+            d2 += (double) e2 * e2;
+            d3 += (double) e3 * e3;
+        }
+        const double d[4] = { d0, d1, d2, d3 };
+        for (int k = 0; k < 4; ++k)
+        {
+            running += d[k];
+            diff[(size_t) (lag + k)] = running > 0.0 ? (float) (d[k] * (lag + k) / running) : 1.0f;
+        }
+    }
+
+    for (; lag <= tauMax; ++lag)
     {
         double d = 0.0;
         for (int j = 0; j < w; ++j)
         {
-            const float delta = frame[(size_t) j] - frame[(size_t) (j + tau)];
+            const float delta = f[j] - f[j + lag];
             d += (double) delta * delta;
         }
         running += d;
-        diff[(size_t) tau] = running > 0.0 ? (float) (d * tau / running) : 1.0f;
+        diff[(size_t) lag] = running > 0.0 ? (float) (d * lag / running) : 1.0f;
     }
 
     // First dip below the threshold (then walk down to the local minimum).
