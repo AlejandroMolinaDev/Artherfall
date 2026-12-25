@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <utility>
+#include <vector>
 
 #include "DSP/Utils/DelayLine.h"
 #include "DSP/Utils/DspMath.h"
@@ -72,22 +73,38 @@ public:
         shimmerWindow = 0.07 * sr;
 
         // Room for: longest line + modulation + shimmer window + margin.
-        const int maxDelay = (int) std::ceil (maxLengthSamples + 0.02 * sr + shimmerWindow) + 16;
-        for (auto& l : lines)
-            l.prepare (maxDelay);
+        // The 16 lines always write together, so they share one write
+        // position; each line keeps its own contiguous block of memory (the
+        // interpolated reads stay within one or two cache lines).
+        tankMaxDelay = (int) std::ceil (maxLengthSamples + 0.02 * sr + shimmerWindow) + 16;
+        const int frames = nextPowerOfTwo (std::max (4, tankMaxDelay + 4));
+        tankMask = frames - 1;
+        tankStride = (size_t) frames + blockSkew;
+        tank.assign (tankStride * (size_t) numLines, 0.0);
 
+        // In-loop all-passes: per-line maximum length (as an AllpassDiffuser
+        // prepared for it would have), one shared write position.
+        int lateFrames = 4;
         for (int i = 0; i < numLines; ++i)
-            lateAP[(size_t) i].prepare ((int) std::ceil (lateBaseSec[(size_t) i] * maxLateScale * sr) + 4);
+        {
+            const int apMax = (int) std::ceil (lateBaseSec[(size_t) i] * maxLateScale * sr) + 4;
+            lateMaxDelay[(size_t) i] = apMax + 2;
+            lateFrames = std::max (lateFrames, nextPowerOfTwo (std::max (4, lateMaxDelay[(size_t) i] + 4)));
+        }
+        lateMask = lateFrames - 1;
+        lateStride = (size_t) lateFrames + blockSkew;
+        late.assign (lateStride * (size_t) numLines, 0.0);
 
         reset();
     }
 
     void reset()
     {
-        for (auto& l : lines) l.reset();
-        for (auto& a : lateAP) a.reset();
-        for (auto& f : hfLP) f.reset();
-        for (auto& f : lfLP) f.reset();
+        std::fill (tank.begin(), tank.end(), 0.0);
+        std::fill (late.begin(), late.end(), 0.0);
+        tankWritePos = lateWritePos = 0;
+        hfZ.fill (0.0);
+        lfZ.fill (0.0);
 
         for (int i = 0; i < numLines; ++i)
         {
@@ -118,6 +135,12 @@ public:
             initialised = true;
         }
 
+        OnePole<double> designer;
+        designer.setCutoff (p.hfCutoffHz, sr);
+        hfA = designer.getCoefficient();
+        designer.setCutoff (p.lfCutoffHz, sr);
+        lfA = designer.getCoefficient();
+
         for (int i = 0; i < numLines; ++i)
         {
             const auto k = (size_t) i;
@@ -126,11 +149,8 @@ public:
             hfStep[k]   = (p.hfShelfGain[k]   - cur.hfShelfGain[k]) * inv;
             lfStep[k]   = (p.lfShelfGain[k]   - cur.lfShelfGain[k]) * inv;
 
-            hfLP[k].setCutoff (p.hfCutoffHz, sr);
-            lfLP[k].setCutoff (p.lfCutoffHz, sr);
-
-            lateAP[k].setDelay (lateBaseSec[k] * p.lateScale * sr);
-            lateAP[k].setGain ((i & 1) ? -p.lateDiffusion : p.lateDiffusion);
+            lateDelay[k] = clamp (lateBaseSec[k] * p.lateScale * sr, 1.0, (double) lateMaxDelay[k]);
+            lateGain[k]  = clamp ((i & 1) ? -p.lateDiffusion : p.lateDiffusion, -0.95, 0.95);
 
             // Per-line modulation rate spread (0.62x .. 1.38x) avoids the lines
             // moving in lockstep (which would sound like a single chorus).
@@ -154,50 +174,131 @@ public:
         for (auto& h : headsB) h.setRatio (p.ratioB);
     }
 
-    /** Processes one stereo sample through the tank. */
+    /** Processes one stereo sample through the tank.
+
+        The lines are processed phase by phase over arrays of 16 (structure
+        of arrays) so the per-line arithmetic vectorises; every line still
+        performs exactly the operations of the scalar description above, in
+        the same order (reads before writes, as in a single delay line). */
     void process (double inL, double inR, double& outL, double& outR) noexcept
     {
-        std::array<double, numLines> v;
-
         cur.modDepthSamples += modDepthStep;
         cur.shimmer         += shimmerStep;
         cur.shimmerBlend    += blendStep;
         cur.saturation      += satStep;
         cur.inputGain       += inGainStep;
 
-        // Values that are the same for every line of this sample, kept in
-        // locals (the delay-line writes could alias the members otherwise).
-        LineContext c;
-        c.modDepth = cur.modDepthSamples;
-        c.shim     = cur.shimmer;
-        c.blend    = clamp (cur.shimmerBlend, 0.0, 1.0);
-        c.sat      = cur.saturation;
-        c.satOn    = c.sat > 1.0e-4;
-        c.linear   = linear;
+        const double modDepth = cur.modDepthSamples;
+        const double shim  = cur.shimmer;
+        const double blend = clamp (cur.shimmerBlend, 0.0, 1.0);
+        const double sat   = cur.saturation;
 
-        // Lines 0..7 can carry shimmer, lines 8..15 never do.
-        if (c.shim > 1.0e-4)
-            for (size_t k = 0; k < (size_t) numShimmerLines; ++k)
-                v[k] = processLine<true> (k, c);
+        alignas (16) std::array<double, numLines> d, y;
+
+        // --- Ramps, modulation phasors and read positions.
+        for (size_t k = 0; k < (size_t) numLines; ++k)
+        {
+            cur.lengthSamples[k] += lenStep[k];
+            cur.gain[k]          += gainStep[k];
+            cur.hfShelfGain[k]   += hfStep[k];
+            cur.lfShelfGain[k]   += lfStep[k];
+
+            // Rotate the modulation phasor (sin/cos oscillator without trig calls).
+            const double re = modRe[k] * rotC[k] - modIm[k] * rotS[k];
+            const double im = modRe[k] * rotS[k] + modIm[k] * rotC[k];
+            modRe[k] = re;
+            modIm[k] = im;
+
+            // Read-before-write: a delay of D samples is tap(D - 1).
+            d[k] = cur.lengthSamples[k] + modDepth * (1.0 + im);
+        }
+
+        // --- Main reads (linear in Eco quality, 4-point Hermite otherwise).
+        if (linear)
+            readTankLinear (d, y);
         else
-            for (size_t k = 0; k < (size_t) numShimmerLines; ++k)
-                v[k] = processLine<false> (k, c);
+            readTankCubic (d, y);
 
-        for (size_t k = (size_t) numShimmerLines; k < (size_t) numLines; ++k)
-            v[k] = processLine<false> (k, c);
+        // --- Shimmer: lines 0..7 crossfade towards their pitch-shifted reads.
+        if (shim > 1.0e-4)
+        {
+            for (size_t k = 0; k < (size_t) numShimmerLines; ++k)
+            {
+                double shifted = 0.0;
+
+                if (blend < 0.999)
+                {
+                    const auto t = headsA[k].next();
+                    shifted += (1.0 - blend) * (t.weightA * tankCubic (k, d[k] - 1.0 + t.offsetA)
+                                              + t.weightB * tankCubic (k, d[k] - 1.0 + t.offsetB));
+                }
+                if (blend > 0.001)
+                {
+                    const auto t = headsB[k].next();
+                    shifted += blend * (t.weightA * tankCubic (k, d[k] - 1.0 + t.offsetA)
+                                      + t.weightB * tankCubic (k, d[k] - 1.0 + t.offsetB));
+                }
+
+                y[k] += shim * (shifted - y[k]);
+            }
+        }
+
+        // --- Late all-pass diffusers (read, then write the new state).
+        lateAllpass (y);
+
+        // --- Frequency-dependent decay (two first-order shelves), saturation, gain.
+        for (size_t k = 0; k < (size_t) numLines; ++k)
+        {
+            double z = hfZ[k];
+            z += hfA * (y[k] - z);
+            z = flushDenormal (z);
+            hfZ[k] = z;
+            double v = z + (y[k] - z) * cur.hfShelfGain[k];
+
+            double lo = lfZ[k];
+            lo += lfA * (v - lo);
+            lo = flushDenormal (lo);
+            lfZ[k] = lo;
+            v += lo * (cur.lfShelfGain[k] - 1.0);
+            y[k] = v;
+        }
+
+        if (sat > 1.0e-4)
+            for (size_t k = 0; k < (size_t) numLines; ++k)
+                y[k] += sat * (softSat (y[k] * 1.5) * (1.0 / 1.5) - y[k]);
+
+        bool anyOutside = false;
+        for (size_t k = 0; k < (size_t) numLines; ++k)
+        {
+            y[k] *= cur.gain[k];
+            anyOutside = anyOutside || ! (std::abs (y[k]) <= 2.0);   // also true for NaN / inf
+        }
+
+        // Safety: never let a NaN in, and gently bound runaway energy
+        // (lanes inside [-2, 2] are untouched by this, as in the scalar code).
+        if (anyOutside)
+        {
+            for (size_t k = 0; k < (size_t) numLines; ++k)
+            {
+                if (! std::isfinite (y[k]))
+                    y[k] = 0.0;
+                else if (std::abs (y[k]) > 2.0)
+                    y[k] = std::copysign (2.0 + fastTanh (std::abs (y[k]) - 2.0), y[k]);
+            }
+        }
 
         // Output taps: two orthogonal +-1 patterns (Hadamard rows) -> L/R decorrelated.
         double l = 0.0, r = 0.0;
-        mixOutput (v, l, r, std::make_index_sequence<numLines> {});
+        mixOutput (y, l, r, std::make_index_sequence<numLines> {});
         outL = l * 0.25;
         outR = r * 0.25;
 
-        hadamard16 (v);
+        hadamard16 (y);
 
         // Inject the input: L into even lines, R into odd lines, with signs.
         const double gl = inL * cur.inputGain * inputScale;
         const double gr = inR * cur.inputGain * inputScale;
-        writeLines (v, gl, gr, std::make_index_sequence<numLines> {});
+        writeTank (y, gl, gr, std::make_index_sequence<numLines> {});
     }
 
     /** Base lengths (seconds) of the 16 lines at Size = 1. */
@@ -218,71 +319,105 @@ public:
     double getShimmerWindow() const noexcept { return shimmerWindow; }
 
 private:
-    struct LineContext
+    /** Sample of line k at (wrapped) position `index`; tap(i) of a line is
+        position writePos - 1 - i. */
+    double tankAt (int index, size_t k) const noexcept
     {
-        double modDepth, shim, blend, sat;
-        bool satOn, linear;
-    };
+        return tank[k * tankStride + (size_t) (index & tankMask)];
+    }
 
-    /** One line of the tank for one sample (see the class comment). */
-    template <bool withShimmer>
-    AETHERFALL_FORCEINLINE double processLine (size_t k, const LineContext& c) noexcept
+    /** DelayLine::tapCubic of line k. */
+    double tankCubic (size_t k, double dd) const noexcept
     {
-        cur.lengthSamples[k] += lenStep[k];
-        cur.gain[k]          += gainStep[k];
-        cur.hfShelfGain[k]   += hfStep[k];
-        cur.lfShelfGain[k]   += lfStep[k];
+        dd = clamp (dd, 1.0, (double) tankMaxDelay - 2.0);
+        const int i = (int) dd;
+        const double f = dd - (double) i;
+        const int base = tankWritePos - 1 - i;   // tap (i); tap (i + j) is base - j
+        return interp::hermite (tankAt (base + 1, k), tankAt (base, k), tankAt (base - 1, k), tankAt (base - 2, k), f);
+    }
 
-        // Rotate the modulation phasor (sin/cos oscillator without trig calls).
-        const double re = modRe[k] * rotC[k] - modIm[k] * rotS[k];
-        const double im = modRe[k] * rotS[k] + modIm[k] * rotC[k];
-        modRe[k] = re;
-        modIm[k] = im;
+    /** tapCubic (d[k] - 1) for every line: positions and fractions in one
+        pass, the four reads per line, then the interpolation in one pass. */
+    void readTankCubic (const std::array<double, numLines>& d, std::array<double, numLines>& y) const noexcept
+    {
+        alignas (16) std::array<double, numLines> f, ym1, y0, y1, y2;
+        alignas (16) std::array<int, numLines> base;
+        const double hi = (double) tankMaxDelay - 2.0;
 
-        // Read-before-write: a delay of D samples is tap(D - 1).
-        const double d = cur.lengthSamples[k] + c.modDepth * (1.0 + im);
-        double y = c.linear ? lines[k].tapLinear (d - 1.0) : lines[k].tapCubic (d - 1.0);
-
-        if constexpr (withShimmer)
+        for (size_t k = 0; k < (size_t) numLines; ++k)
         {
-            double shifted = 0.0;
-
-            if (c.blend < 0.999)
-            {
-                const auto t = headsA[k].next();
-                shifted += (1.0 - c.blend) * (t.weightA * lines[k].tapCubic (d - 1.0 + t.offsetA)
-                                            + t.weightB * lines[k].tapCubic (d - 1.0 + t.offsetB));
-            }
-            if (c.blend > 0.001)
-            {
-                const auto t = headsB[k].next();
-                shifted += c.blend * (t.weightA * lines[k].tapCubic (d - 1.0 + t.offsetA)
-                                    + t.weightB * lines[k].tapCubic (d - 1.0 + t.offsetB));
-            }
-
-            y += c.shim * (shifted - y);
+            const double dd = clamp (d[k] - 1.0, 1.0, hi);
+            const int i = (int) dd;
+            f[k] = dd - (double) i;
+            base[k] = tankWritePos - 1 - i;
         }
 
-        y = lateAP[k].process (y);
+        for (size_t k = 0; k < (size_t) numLines; ++k)
+        {
+            ym1[k] = tankAt (base[k] + 1, k);
+            y0[k]  = tankAt (base[k], k);
+            y1[k]  = tankAt (base[k] - 1, k);
+            y2[k]  = tankAt (base[k] - 2, k);
+        }
 
-        // Frequency-dependent decay: two first-order shelves.
-        const double lp = hfLP[k].processLP (y);
-        y = lp + (y - lp) * cur.hfShelfGain[k];
-        const double lo = lfLP[k].processLP (y);
-        y += lo * (cur.lfShelfGain[k] - 1.0);
+        for (size_t k = 0; k < (size_t) numLines; ++k)
+            y[k] = interp::hermite (ym1[k], y0[k], y1[k], y2[k], f[k]);
+    }
 
-        if (c.satOn)
-            y += c.sat * (softSat (y * 1.5) * (1.0 / 1.5) - y);
+    /** tapLinear (d[k] - 1) for every line (Eco quality). */
+    void readTankLinear (const std::array<double, numLines>& d, std::array<double, numLines>& y) const noexcept
+    {
+        alignas (16) std::array<double, numLines> f, y0, y1;
+        alignas (16) std::array<int, numLines> base;
+        const double hi = (double) tankMaxDelay;
 
-        y *= cur.gain[k];
+        for (size_t k = 0; k < (size_t) numLines; ++k)
+        {
+            const double dd = clamp (d[k] - 1.0, 0.0, hi);
+            const int i = (int) dd;
+            f[k] = dd - (double) i;
+            base[k] = tankWritePos - 1 - i;
+        }
 
-        // Safety: never let a NaN in, and gently bound runaway energy.
-        if (! std::isfinite (y))
-            y = 0.0;
-        else if (std::abs (y) > 2.0)
-            y = std::copysign (2.0 + fastTanh (std::abs (y) - 2.0), y);
+        for (size_t k = 0; k < (size_t) numLines; ++k)
+        {
+            y0[k] = tankAt (base[k], k);
+            y1[k] = tankAt (base[k] - 1, k);
+        }
 
-        return y;
+        for (size_t k = 0; k < (size_t) numLines; ++k)
+            y[k] = interp::linear (y0[k], y1[k], f[k]);
+    }
+
+    /** The 16 AllpassDiffuser::process calls of one sample, phase by phase. */
+    void lateAllpass (std::array<double, numLines>& y) noexcept
+    {
+        alignas (16) std::array<double, numLines> f, a0, a1, w;
+        alignas (16) std::array<int, numLines> base;
+
+        for (size_t k = 0; k < (size_t) numLines; ++k)
+        {
+            const double dd = clamp (lateDelay[k] - 1.0, 0.0, (double) lateMaxDelay[k]);
+            const int i = (int) dd;
+            f[k] = dd - (double) i;
+            base[k] = lateWritePos - 1 - i;
+        }
+
+        for (size_t k = 0; k < (size_t) numLines; ++k)
+        {
+            a0[k] = late[k * lateStride + (size_t) (base[k] & lateMask)];
+            a1[k] = late[k * lateStride + (size_t) ((base[k] - 1) & lateMask)];
+        }
+
+        double* slot = late.data() + (size_t) lateWritePos;
+        for (size_t k = 0; k < (size_t) numLines; ++k)
+        {
+            const double delayed = interp::linear (a0[k], a1[k], f[k]);
+            w[k] = y[k] - lateGain[k] * delayed;
+            slot[k * lateStride] = flushDenormal (w[k]);
+            y[k] = lateGain[k] * w[k] + delayed;
+        }
+        lateWritePos = (lateWritePos + 1) & lateMask;
     }
 
     /** Output taps with compile-time +-1 signs (the multiplications fold away). */
@@ -294,9 +429,11 @@ private:
 
     /** Writes the mixed lines back, with the input injected (compile-time signs). */
     template <size_t... I>
-    void writeLines (const std::array<double, numLines>& v, double gl, double gr, std::index_sequence<I...>) noexcept
+    void writeTank (const std::array<double, numLines>& v, double gl, double gr, std::index_sequence<I...>) noexcept
     {
-        (lines[I].write (flushDenormal (v[I] + inSign[I] * ((I & 1) ? gr : gl))), ...);
+        double* slot = tank.data() + (size_t) tankWritePos;
+        ((slot[I * tankStride] = flushDenormal (v[I] + inSign[I] * ((I & 1) ? gr : gl))), ...);
+        tankWritePos = (tankWritePos + 1) & tankMask;
     }
 
     /** One butterfly stage of the Walsh-Hadamard transform. `len` is a
@@ -340,13 +477,23 @@ private:
 
     static constexpr double inputScale = 0.3535533906; // 1 / sqrt(8): 8 lines per channel
 
-    std::array<DelayLine<double>, numLines> lines;
-    std::array<AllpassDiffuser<double>, numLines> lateAP;
-    std::array<OnePole<double>, numLines> hfLP, lfLP;
+    // Power-of-two blocks would put the same position of every line in the
+    // same cache set (16 lines > 8 ways): skew each block by one cache line.
+    static constexpr size_t blockSkew = 8;
+
+    std::vector<double> tank;                 // 16 main delay lines, one block each
+    std::vector<double> late;                 // 16 in-loop all-pass lines, one block each
+    size_t tankStride = 0, lateStride = 0;
+    int tankMask = 0, tankWritePos = 0, tankMaxDelay = 0;
+    int lateMask = 0, lateWritePos = 0;
+    std::array<int, numLines> lateMaxDelay {};
+    alignas (16) std::array<double, numLines> lateDelay {}, lateGain {};
+    alignas (16) std::array<double, numLines> hfZ {}, lfZ {};
+    double hfA = 1.0, lfA = 1.0;
     std::array<GranularHeads<double>, numShimmerLines> headsA, headsB;
 
-    std::array<double, numLines> modRe {}, modIm {}, rotC {}, rotS {};
-    std::array<double, numLines> lenStep {}, gainStep {}, hfStep {}, lfStep {};
+    alignas (16) std::array<double, numLines> modRe {}, modIm {}, rotC {}, rotS {};
+    alignas (16) std::array<double, numLines> lenStep {}, gainStep {}, hfStep {}, lfStep {};
     double modDepthStep = 0.0, shimmerStep = 0.0, blendStep = 0.0, satStep = 0.0, inGainStep = 0.0;
 
     Params cur;

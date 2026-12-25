@@ -25,6 +25,8 @@ public:
     /** Sets the coefficient directly (0 = frozen, 1 = no filtering). */
     void setCoefficient (T coeff) noexcept { a = clamp (coeff, T (0), T (1)); }
 
+    T getCoefficient() const noexcept { return a; }
+
     void reset (T v = T (0)) noexcept { z = v; }
 
     T processLP (T x) noexcept
