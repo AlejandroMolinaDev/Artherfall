@@ -35,7 +35,7 @@ protected:
     void prepareModule() override;
 
 private:
-    float glueGain (float levelDb, const ModContext& ctx) noexcept;
+    static float glueGain (float levelDb, float thr, float slope) noexcept;
 
     std::array<dsp::Biquad<float>, 2> tiltLow, tiltHigh;
     std::array<dsp::SVF<float>, 2> hpf, lpf;

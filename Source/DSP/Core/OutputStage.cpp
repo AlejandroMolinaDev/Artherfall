@@ -46,18 +46,17 @@ void OutputStage::reset()
     primed = false;
 }
 
-float OutputStage::glueGain (float levelDb, const ModContext& ctx) noexcept
+float OutputStage::glueGain (float levelDb, float thr, float slope) noexcept
 {
     // Soft-knee (6 dB) static curve -> target gain reduction in dB.
-    const float thr = ctx.get (PID::OutGlueThresh);
-    const float ratio = std::max (1.0f, ctx.get (PID::OutGlueRatio));
+    // slope = 1 - 1 / ratio (constant over a chunk).
     constexpr float knee = 6.0f;
     const float over = levelDb - thr;
     float compressed = 0.0f;
     if (2.0f * over <= -knee)       compressed = 0.0f;
     else if (2.0f * over < knee)    compressed = (over + knee * 0.5f) * (over + knee * 0.5f) / (2.0f * knee);
     else                            compressed = over;
-    return -compressed * (1.0f - 1.0f / ratio);
+    return -compressed * slope;
 }
 
 void OutputStage::process (juce::AudioBuffer<float>& wet, const float* dryL, const float* dryR,
@@ -127,6 +126,14 @@ void OutputStage::process (juce::AudioBuffer<float>& wet, const float* dryL, con
     const float duckRel = std::exp (-1.0f / (std::max (5.0f, ctx.get (PID::OutDuckRelease)) * 0.001f * sr));
     const float duckAmt = clamp (ctx.get (PID::OutDuck), 0.0f, 1.0f);
     const float duckThr = ctx.get (PID::OutDuckThresh);
+    const float glueThr = ctx.get (PID::OutGlueThresh);
+    const float glueSlope = 1.0f - 1.0f / std::max (1.0f, ctx.get (PID::OutGlueRatio));
+
+    // Ducking amount 0: the full formula gives a reduction of exactly
+    // (-duckAmt) * 0 (a signed zero) and a gain of exactly 1, so the per-sample
+    // log10 / pow are skipped (the envelope keeps running).
+    const bool duckActive = ! exactlyEqual (duckAmt, 0.0f);
+    const float duckOffGrDb = -duckAmt * 0.0f;
 
     float* L = wet.getWritePointer (0);
     float* R = wet.getWritePointer (1);
@@ -156,12 +163,17 @@ void OutputStage::process (juce::AudioBuffer<float>& wet, const float* dryL, con
         {
             const float level = std::max (std::abs (l), std::abs (r));
             const float levelDb = gainToDb (level + 1.0e-9f);
-            const float target = glueGain (levelDb, ctx);
+            const float target = glueGain (levelDb, glueThr, glueSlope);
             glueGrDb = target + (target < glueGrDb ? glueAtk : glueRel) * (glueGrDb - target);
-            const float g = dbToGain (glueGrDb + glueMakeup);
-            const float gg = 1.0f + go * (g - 1.0f);
-            l *= gg;
-            r *= gg;
+            // Glue fully off: 1 + 0 * (g - 1) is exactly 1 for any finite g
+            // (g is finite whenever the envelope is), so the pow is skipped.
+            if (! exactlyEqual (go, 0.0f) || ! std::isfinite (glueGrDb))
+            {
+                const float g = dbToGain (glueGrDb + glueMakeup);
+                const float gg = 1.0f + go * (g - 1.0f);
+                l *= gg;
+                r *= gg;
+            }
             maxGlueGr = std::min (maxGlueGr, go * glueGrDb);
         }
 
@@ -169,11 +181,18 @@ void OutputStage::process (juce::AudioBuffer<float>& wet, const float* dryL, con
         {
             const float d = std::max (std::abs (dryL[i]), std::abs (dryR[i]));
             duckEnv = d + (d > duckEnv ? duckAtk : duckRel) * (duckEnv - d);
-            const float over = std::max (0.0f, gainToDb (duckEnv + 1.0e-9f) - duckThr);
-            duckGrDb = -duckAmt * std::min (30.0f, over * 1.5f);
-            const float g = dbToGain (duckGrDb);
-            l *= g;
-            r *= g;
+            if (duckActive)
+            {
+                const float over = std::max (0.0f, gainToDb (duckEnv + 1.0e-9f) - duckThr);
+                duckGrDb = -duckAmt * std::min (30.0f, over * 1.5f);
+                const float g = dbToGain (duckGrDb);
+                l *= g;
+                r *= g;
+            }
+            else
+            {
+                duckGrDb = duckOffGrDb;
+            }
             maxDuckGr = std::min (maxDuckGr, duckGrDb);
         }
 
