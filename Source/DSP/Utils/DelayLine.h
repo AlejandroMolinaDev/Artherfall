@@ -59,7 +59,9 @@ public:
         d = clamp (d, T (0), (T) maxDelay);
         const int i = (int) d;
         const T f = d - (T) i;
-        return interp::linear (tap (i), tap (i + 1), f);
+        const int base = writePos - 1 - i;          // index of tap (i)
+        const T* b = buffer.data();
+        return interp::linear (b[(size_t) (base & mask)], b[(size_t) ((base - 1) & mask)], f);
     }
 
     /** Fractional tap, 4-point Hermite interpolation. Needs d >= 1 so that the
@@ -69,7 +71,10 @@ public:
         d = clamp (d, T (1), (T) maxDelay - T (2));
         const int i = (int) d;
         const T f = d - (T) i;
-        return interp::hermite (tap (i - 1), tap (i), tap (i + 1), tap (i + 2), f);
+        const int base = writePos - 1 - i;          // index of tap (i); tap (i + k) is base - k
+        const T* b = buffer.data();
+        return interp::hermite (b[(size_t) ((base + 1) & mask)], b[(size_t) (base & mask)],
+                                b[(size_t) ((base - 1) & mask)], b[(size_t) ((base - 2) & mask)], f);
     }
 
 private:
