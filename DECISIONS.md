@@ -250,3 +250,20 @@ Formato: fecha · decisión · motivo.
   `onValueChange` cuando no hay arrastre.
 - **Nota de tests:** los cambios programáticos de un `Slider` no generan gesto (no crean punto de undo); en la UI
   real el arrastre, el doble clic y la rueda sí lo generan. Los tests simulan el arrastre con eventos de ratón.
+
+### 2026-12-25 · Optimización de CPU con invarianza de audio (F12)
+- **Decisión:** toda optimización se valida con un null test offline (`tests/NullTestHarness.cpp`, 128 escenarios)
+  contra la salida de la versión anterior; solo se conservan cambios bit-exactos (el umbral permitido era
+  -120 dBFS, pero ninguno de los cambios conservados lo necesitó). Métrica de coste: instrucciones dentro de
+  `processBlock` (callgrind) y, si cambia la memoria, coste con simulación de caché (Ir + 10·L1 + 100·LL); el reloj
+  del contenedor varía ±25 % y solo sirve para A/B intercalados largos.
+- **Decisión:** no se saltan filtros cuya mezcla sea 0 (color del core, HPF/LPF, bass mono, difusores bloom): su
+  estado debe seguir corriendo para que activarlos sea idéntico y sin clic. No se aproximan funciones
+  trascendentes ni se cambia la FFT (cambiarían el redondeo).
+- **Hallazgo:** los 16 buffers del FDN medían 2^n `double` cada uno; la misma posición de las 16 líneas caía en el
+  mismo conjunto de la caché L1 (16 > 8 vías). Desplazar cada bloque una línea de caché redujo los fallos de L1
+  un 28 % (ver `docs/PERF_AUDIT.md`).
+- **Pendiente de decisión del usuario:** `setLatencySamples` se llama desde el hilo de audio al añadir/quitar
+  Spectral (en VST3 JUCE usa un `AsyncUpdater`, con lock y post de mensaje). Se deja igual hasta que el usuario
+  decida.
+

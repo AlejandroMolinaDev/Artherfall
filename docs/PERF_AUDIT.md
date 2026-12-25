@@ -78,10 +78,58 @@ difusores bloom): su estado debe seguir corriendo para que activarlos no cambie 
 
 ## 5. Resultados (Fase 2)
 
-Cada cambio: compilar, null test de los 128 escenarios, medir instrucciones; se conserva solo si es exacto (o
-< -120 dBFS) y mejora de forma medible.
+Cada cambio: compilar, null test de los 128 escenarios, medir instrucciones (y coste con caché cuando cambia la
+disposición de memoria); se conserva solo si es exacto (o < -120 dBFS) y mejora de forma medible. **Todos los
+cambios conservados son bit-exactos (128/128 escenarios, residuo -inf dBFS).** Porcentajes respecto al commit
+anterior.
 
-| # | Cambio | Null test | Instr. solo core | Instr. cadena típica | Commit |
+| # | Cambio | Instr. solo core | Instr. cadena típica | Otros | Commit |
 |---|---|---|---|---|---|
-| O1 | OutputStage sin log10/pow muertos | 128/128 bit-exactos | -2.98 % | -1.76 % | 8369a6b |
-| O2a | Hadamard desenrollada | 128/128 bit-exactos | -6.7 % | -4.1 % | de86238 |
+| O1 | OutputStage: sin log10/pow muertos (ducker/glue apagados), umbral y 1/ratio por trozo | -3.0 % | -1.8 % | etapas automatizadas -1.5 % | 8369a6b |
+| O2a | FDN: Hadamard desenrollada en compilación | -6.7 % | -4.1 % | | de86238 |
+| O2b | DelayLine: índice base compartido en tapLinear/tapCubic | -1.7 % | -2.0 % | | 8cdc87e |
+| O2c | FDN: invariantes por muestra fuera del bucle de líneas, signos ±1 constantes | -3.2 % | -1.4 % | pesada -0.8 % | 9d776a3 |
+| O4 | PitchTracker: 4 retardos a la vez (acumuladores independientes) | — | — | pesada -1.3 % | 7178016 |
+| O5 | Color del core: banco SoA de 8 biquads | -2.7 % | -1.6 % | | 11c2420 |
+| O7 | Saturator: curva fuera del bucle, shape(bias) una vez | — | -1.2 % | | 24c1b25 |
+| O8 | StereoEngine: cos/sin de pan/orbit una vez por muestra | — | ≈0 (pan/orbit apagados) | escenario con pan+orbit -1.9 % | d211a58 |
+| O9 | FDN16 en SoA + memoria por línea desplazada una línea de caché | CEst -5.4 % | CEst -4.1 % | shimmer -3.8 %, pesada -2.2 %; fallos L1 -28 % | 57a628a |
+| O10 | MultiTap: constantes de paneo por trozo | — | — | escenario multitap -0.8 % | 2c64a8d |
+| O12 | Granular: solo granos activos (máscara de bits, mismo orden de suma) | — | -3.0 % | | 823e0a8 |
+
+Descartados tras medir (revertidos): banco SoA para el crossover de InputStage (0.00 %: el compilador ya lo
+optimizaba); disposición intercalada de las 16 líneas del FDN (menos instrucciones pero 1 de 8 `double` útil por
+línea de caché en las lecturas: peor con shimmer).
+
+### Total: versión original → final
+
+| Escenario | Instrucciones | Coste estimado con caché (CEst) |
+|---|---|---|
+| Solo core | 2.315 G → 1.874 G (**-19.0 %**) | 2.486 G → 1.997 G (**-19.7 %**) |
+| Cadena típica (5 módulos + shimmer) | 3.684 G → 3.072 G (**-16.6 %**) | 3.905 G → 3.241 G (**-17.0 %**) |
+| Preset "Ice Cathedral" (shimmer) | 3.233 G → 2.742 G (**-15.2 %**) | 3.440 G → 2.899 G (**-15.7 %**) |
+| Cadena pesada (8 módulos) | 6.551 G → 5.812 G (**-11.3 %**) | 6.903 G → 6.110 G (**-11.5 %**) |
+
+Tiempo real, los 128 escenarios (832 s de audio), 4 pasadas intercaladas: **34.9 s → 28.5 s (-18.4 %)**; cada
+pasada de la versión final fue más rápida que todas las de la original. En este contenedor: 4.2 % → 3.4 % de un
+núcleo de media.
+
+Seguridad en tiempo real: ningún cambio añade asignaciones, locks ni llamadas al sistema (la memoria del FDN se
+reserva en `prepare`, los temporales son `std::array` en pila). Suite completa (`ctest`: unitarios, `[audit]`,
+`[gui]`, 13 escenarios de host contra el `.vst3`): 104/104 en verde.
+
+## 6. Pendiente
+
+- **Hallazgo 12 (tiempo real, requiere decisión):** `setLatencySamples` desde el hilo de audio cuando cambia la
+  latencia (añadir/quitar Spectral). En VST3, JUCE lo encamina con `AsyncUpdater` (lock interno + post de mensaje).
+  Solo ocurre en ese cambio de cadena (acción del usuario). Moverlo al hilo de mensajes cambiaría el momento en que
+  el host se entera; se deja para una decisión explícita.
+- **FFT de Spectral** (78 % del módulo): la FFT genérica de JUCE en Linux/Windows hace una FFT compleja de tamaño n
+  para entrada real. Una FFT más rápida (empaquetar L+R en una compleja, pffft, IPP) cambia el redondeo: no es
+  bit-exacta; habría que medir si queda < -120 dBFS (con la realimentación del shimmer espectral). En macOS JUCE ya
+  usa Accelerate.
+- Difusores early/bloom de ATMOS CORE en 2 carriles (L/R): ganancia esperada pequeña (como el crossover de
+  InputStage); no intentado.
+- Micro-optimizaciones de Resonator / Drone / ModFX / TapeDelay (constantes por voz fuera del bucle): coste ya
+  repartido, ganancia esperada < 1 % por módulo.
+- Ventana de análisis de Spectral sin módulo por muestra (dos tramos contiguos): ≈ 2 % del módulo.

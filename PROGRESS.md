@@ -3,9 +3,10 @@
 > Este archivo es la memoria entre sesiones. Actualizar SIEMPRE antes de cerrar una sesión.
 
 ## Estado actual
-- **Fase:** F11 – QA y entrega **terminada en lo automatizable** → falta la QA manual en DAWs reales (usuario) y
-  crear el primer tag de release cuando el usuario lo decida. Todas las fases F0–F10 están completas.
-- Última actualización: 2026-11-25 (sesión 1).
+- **Fase:** F12 – optimización de CPU/memoria (null-test safe) **terminada**: -16 a -20 % de CPU en los casos
+  típicos, salida bit-idéntica a la versión anterior en los 128 escenarios del null test. F0–F11 completas; falta la
+  QA manual en DAWs reales (usuario) y crear el primer tag de release cuando el usuario lo decida.
+- Última actualización: 2026-12-25 (sesión 3).
 
 ## Terminado
 - **F0 – Base:** CMake + JUCE 8.0.17 (FetchContent) + Catch2 v3.16.1; VST3/AU/Standalone; mono→estéreo y
@@ -187,6 +188,23 @@ casos para considerarlas funcionando. Pasos (marcar al terminar):
       todos los tests (unitarios, `[audit]`, `[gui]`, 13 escenarios de host contra el `.vst3` de Windows) y
       pluginval nivel 10. macOS sigue sin arrancar (billing de la cuenta).
 
+## Optimización de CPU / memoria (F12, sesión 3) — TERMINADA
+Reglas del usuario: sin cambios de UI ni de parámetros, audio idéntico (o residuo < -120 dBFS), nada de
+asignaciones/locks/syscalls en el hilo de audio. Informe completo: `docs/PERF_AUDIT.md`.
+- [x] Fase 1: auditoría del hilo de audio, perfil con callgrind, informe priorizado (`docs/PERF_AUDIT.md`).
+- [x] Arnés de null test `tests/NullTestHarness.cpp` (`[.null]`, oculto): 128 escenarios (63 presets, 18 módulos ×
+      3 ajustes, automatización de core / etapas / cadena, MIDI + transporte, 44.1 kHz con bloques irregulares,
+      96 kHz, 3 calidades); modos `record` / `compare` (falla > -120 dBFS) y tiempos por escenario.
+- [x] Fase 2: 11 optimizaciones conservadas, **todas bit-exactas** (ver tabla en el informe): OutputStage sin
+      log10/pow muertos; Hadamard del FDN desenrollada; índices de DelayLine; invariantes del FDN fuera del bucle;
+      YIN con 4 acumuladores; banco SoA para los biquads de color; Saturator sin shape(bias) por muestra; Stereo con
+      trig compartida; **FDN16 en SoA con memoria por línea desplazada** (arregla conflictos de caché L1); MultiTap
+      con constantes de paneo; Granular con máscara de granos activos. 2 experimentos revertidos por no mejorar.
+- [x] Resultado: instrucciones -19 % (solo core), -17 % (cadena típica), -15 % (preset con shimmer), -11 % (cadena
+      pesada); tiempo real de los 128 escenarios -18 %. `ctest` 104/104.
+- Referencia del null test: se graba con el commit `7b07847` (arnés + DSP original) o con cualquier commit
+  posterior (todos producen la misma salida). Las referencias viven fuera del repo (~310 MB).
+
 ## A medias
 - Nada a medias en el código.
 
@@ -194,7 +212,12 @@ casos para considerarlas funcionando. Pasos (marcar al terminar):
 1. **Usuario:** pasar la checklist "QA manual" del README en FL Studio (Windows/Mac) y otros DAWs; reportar lo que
    falle o suene mal (niveles de módulos, presets, colores del tanque).
 2. **Usuario:** si quiere binarios publicados: `git tag v0.1.0 && git push origin v0.1.0` (o pedírselo a Claude).
-3. **Siguiente sesión de Claude** (mejoras sugeridas, por orden de valor):
+3. **Usuario (decisión):** ¿mover `setLatencySamples` fuera del hilo de audio? (hallazgo 12 de `docs/PERF_AUDIT.md`;
+   hoy solo ocurre al añadir/quitar Spectral). Sin respuesta, se deja como está.
+4. **Siguiente sesión de Claude** (mejoras sugeridas, por orden de valor):
+   - Optimización: pendientes de `docs/PERF_AUDIT.md` §6 (FFT más rápida para Spectral solo si el null test queda
+     < -120 dBFS; difusores early/bloom en 2 carriles; micro-optimizaciones de Resonator/Drone/ModFX/Tape). Antes de
+     tocar el DSP: grabar la referencia del null test con el commit actual y comparar tras cada cambio.
    - Afinar sonido según el feedback de escucha (niveles de cada módulo/preset, profundidades de modulación).
    - Fuente "MIDI CC n" configurable en la matriz.
    - Renderizado OpenGL opcional del visualizador (`juce_opengl`), con fallback a software.

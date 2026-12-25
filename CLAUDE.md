@@ -27,6 +27,10 @@ ctest --test-dir build --output-on-failure
 ./build/tests/AetherfallTests_artefacts/Release/AetherfallTests            # unitarios
 ./build/tests/AetherfallHostTests_artefacts/Release/AetherfallHostTests    # escenarios de DAW contra el .vst3
 
+# Null test de optimización (oculto): grabar referencia con el commit actual y comparar tras cada cambio
+AETHERFALL_NULL_DIR=/tmp/nullref AETHERFALL_NULL_MODE=record  ./build/tests/AetherfallTests_artefacts/Release/AetherfallTests "[.null]"
+AETHERFALL_NULL_DIR=/tmp/nullref AETHERFALL_NULL_MODE=compare ./build/tests/AetherfallTests_artefacts/Release/AetherfallTests "[.null]"
+
 # Ocultos: benchmarks y capturas de la GUI
 ./build/tests/AetherfallTests_artefacts/Release/AetherfallTests "[.bench]"
 AETHERFALL_SNAPSHOT_DIR=/tmp/snaps ./build/tests/AetherfallTests_artefacts/Release/AetherfallTests "[.gui]"
