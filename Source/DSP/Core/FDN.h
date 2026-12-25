@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <utility>
 
 #include "DSP/Utils/DelayLine.h"
 #include "DSP/Utils/DspMath.h"
@@ -164,78 +165,30 @@ public:
         cur.saturation      += satStep;
         cur.inputGain       += inGainStep;
 
-        const double shim  = cur.shimmer;
-        const double blend = clamp (cur.shimmerBlend, 0.0, 1.0);
-        const double sat   = cur.saturation;
+        // Values that are the same for every line of this sample, kept in
+        // locals (the delay-line writes could alias the members otherwise).
+        LineContext c;
+        c.modDepth = cur.modDepthSamples;
+        c.shim     = cur.shimmer;
+        c.blend    = clamp (cur.shimmerBlend, 0.0, 1.0);
+        c.sat      = cur.saturation;
+        c.satOn    = c.sat > 1.0e-4;
+        c.linear   = linear;
 
-        for (int i = 0; i < numLines; ++i)
-        {
-            const auto k = (size_t) i;
+        // Lines 0..7 can carry shimmer, lines 8..15 never do.
+        if (c.shim > 1.0e-4)
+            for (size_t k = 0; k < (size_t) numShimmerLines; ++k)
+                v[k] = processLine<true> (k, c);
+        else
+            for (size_t k = 0; k < (size_t) numShimmerLines; ++k)
+                v[k] = processLine<false> (k, c);
 
-            cur.lengthSamples[k] += lenStep[k];
-            cur.gain[k]          += gainStep[k];
-            cur.hfShelfGain[k]   += hfStep[k];
-            cur.lfShelfGain[k]   += lfStep[k];
-
-            // Rotate the modulation phasor (sin/cos oscillator without trig calls).
-            const double re = modRe[k] * rotC[k] - modIm[k] * rotS[k];
-            const double im = modRe[k] * rotS[k] + modIm[k] * rotC[k];
-            modRe[k] = re;
-            modIm[k] = im;
-
-            // Read-before-write: a delay of D samples is tap(D - 1).
-            const double d = cur.lengthSamples[k] + cur.modDepthSamples * (1.0 + im);
-            double y = linear ? lines[k].tapLinear (d - 1.0) : lines[k].tapCubic (d - 1.0);
-
-            if (i < numShimmerLines && shim > 1.0e-4)
-            {
-                double shifted = 0.0;
-
-                if (blend < 0.999)
-                {
-                    const auto t = headsA[k].next();
-                    shifted += (1.0 - blend) * (t.weightA * lines[k].tapCubic (d - 1.0 + t.offsetA)
-                                              + t.weightB * lines[k].tapCubic (d - 1.0 + t.offsetB));
-                }
-                if (blend > 0.001)
-                {
-                    const auto t = headsB[k].next();
-                    shifted += blend * (t.weightA * lines[k].tapCubic (d - 1.0 + t.offsetA)
-                                      + t.weightB * lines[k].tapCubic (d - 1.0 + t.offsetB));
-                }
-
-                y += shim * (shifted - y);
-            }
-
-            y = lateAP[k].process (y);
-
-            // Frequency-dependent decay: two first-order shelves.
-            const double lp = hfLP[k].processLP (y);
-            y = lp + (y - lp) * cur.hfShelfGain[k];
-            const double lo = lfLP[k].processLP (y);
-            y += lo * (cur.lfShelfGain[k] - 1.0);
-
-            if (sat > 1.0e-4)
-                y += sat * (softSat (y * 1.5) * (1.0 / 1.5) - y);
-
-            y *= cur.gain[k];
-
-            // Safety: never let a NaN in, and gently bound runaway energy.
-            if (! std::isfinite (y))
-                y = 0.0;
-            else if (std::abs (y) > 2.0)
-                y = std::copysign (2.0 + fastTanh (std::abs (y) - 2.0), y);
-
-            v[k] = y;
-        }
+        for (size_t k = (size_t) numShimmerLines; k < (size_t) numLines; ++k)
+            v[k] = processLine<false> (k, c);
 
         // Output taps: two orthogonal +-1 patterns (Hadamard rows) -> L/R decorrelated.
         double l = 0.0, r = 0.0;
-        for (int i = 0; i < numLines; ++i)
-        {
-            l += tapSignL[(size_t) i] * v[(size_t) i];
-            r += tapSignR[(size_t) i] * v[(size_t) i];
-        }
+        mixOutput (v, l, r, std::make_index_sequence<numLines> {});
         outL = l * 0.25;
         outR = r * 0.25;
 
@@ -244,11 +197,7 @@ public:
         // Inject the input: L into even lines, R into odd lines, with signs.
         const double gl = inL * cur.inputGain * inputScale;
         const double gr = inR * cur.inputGain * inputScale;
-        for (int i = 0; i < numLines; ++i)
-        {
-            const double in = (i & 1) ? gr : gl;
-            lines[(size_t) i].write (flushDenormal (v[(size_t) i] + inSign[(size_t) i] * in));
-        }
+        writeLines (v, gl, gr, std::make_index_sequence<numLines> {});
     }
 
     /** Base lengths (seconds) of the 16 lines at Size = 1. */
@@ -269,6 +218,87 @@ public:
     double getShimmerWindow() const noexcept { return shimmerWindow; }
 
 private:
+    struct LineContext
+    {
+        double modDepth, shim, blend, sat;
+        bool satOn, linear;
+    };
+
+    /** One line of the tank for one sample (see the class comment). */
+    template <bool withShimmer>
+    AETHERFALL_FORCEINLINE double processLine (size_t k, const LineContext& c) noexcept
+    {
+        cur.lengthSamples[k] += lenStep[k];
+        cur.gain[k]          += gainStep[k];
+        cur.hfShelfGain[k]   += hfStep[k];
+        cur.lfShelfGain[k]   += lfStep[k];
+
+        // Rotate the modulation phasor (sin/cos oscillator without trig calls).
+        const double re = modRe[k] * rotC[k] - modIm[k] * rotS[k];
+        const double im = modRe[k] * rotS[k] + modIm[k] * rotC[k];
+        modRe[k] = re;
+        modIm[k] = im;
+
+        // Read-before-write: a delay of D samples is tap(D - 1).
+        const double d = cur.lengthSamples[k] + c.modDepth * (1.0 + im);
+        double y = c.linear ? lines[k].tapLinear (d - 1.0) : lines[k].tapCubic (d - 1.0);
+
+        if constexpr (withShimmer)
+        {
+            double shifted = 0.0;
+
+            if (c.blend < 0.999)
+            {
+                const auto t = headsA[k].next();
+                shifted += (1.0 - c.blend) * (t.weightA * lines[k].tapCubic (d - 1.0 + t.offsetA)
+                                            + t.weightB * lines[k].tapCubic (d - 1.0 + t.offsetB));
+            }
+            if (c.blend > 0.001)
+            {
+                const auto t = headsB[k].next();
+                shifted += c.blend * (t.weightA * lines[k].tapCubic (d - 1.0 + t.offsetA)
+                                    + t.weightB * lines[k].tapCubic (d - 1.0 + t.offsetB));
+            }
+
+            y += c.shim * (shifted - y);
+        }
+
+        y = lateAP[k].process (y);
+
+        // Frequency-dependent decay: two first-order shelves.
+        const double lp = hfLP[k].processLP (y);
+        y = lp + (y - lp) * cur.hfShelfGain[k];
+        const double lo = lfLP[k].processLP (y);
+        y += lo * (cur.lfShelfGain[k] - 1.0);
+
+        if (c.satOn)
+            y += c.sat * (softSat (y * 1.5) * (1.0 / 1.5) - y);
+
+        y *= cur.gain[k];
+
+        // Safety: never let a NaN in, and gently bound runaway energy.
+        if (! std::isfinite (y))
+            y = 0.0;
+        else if (std::abs (y) > 2.0)
+            y = std::copysign (2.0 + fastTanh (std::abs (y) - 2.0), y);
+
+        return y;
+    }
+
+    /** Output taps with compile-time +-1 signs (the multiplications fold away). */
+    template <size_t... I>
+    static void mixOutput (const std::array<double, numLines>& v, double& l, double& r, std::index_sequence<I...>) noexcept
+    {
+        ((l += tapSignL[I] * v[I], r += tapSignR[I] * v[I]), ...);
+    }
+
+    /** Writes the mixed lines back, with the input injected (compile-time signs). */
+    template <size_t... I>
+    void writeLines (const std::array<double, numLines>& v, double gl, double gr, std::index_sequence<I...>) noexcept
+    {
+        (lines[I].write (flushDenormal (v[I] + inSign[I] * ((I & 1) ? gr : gl))), ...);
+    }
+
     /** One butterfly stage of the Walsh-Hadamard transform. `len` is a
         compile-time constant so the 8 butterflies unroll with fixed indices
         (the nested runtime loops cost more than the additions themselves). */

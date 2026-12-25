@@ -10,6 +10,14 @@
 // -----------------------------------------------------------------------------
 // Small math helpers used across the DSP code. Header-only, allocation-free.
 // -----------------------------------------------------------------------------
+/** Forces inlining of small hot functions inside per-sample loops (the
+    compiler sometimes declines for templates with several call sites). */
+#if defined (_MSC_VER)
+ #define AETHERFALL_FORCEINLINE __forceinline
+#else
+ #define AETHERFALL_FORCEINLINE inline __attribute__ ((always_inline))
+#endif
+
 namespace aetherfall::dsp
 {
 
