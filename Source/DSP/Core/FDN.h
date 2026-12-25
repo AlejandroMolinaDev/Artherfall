@@ -269,17 +269,28 @@ public:
     double getShimmerWindow() const noexcept { return shimmerWindow; }
 
 private:
+    /** One butterfly stage of the Walsh-Hadamard transform. `len` is a
+        compile-time constant so the 8 butterflies unroll with fixed indices
+        (the nested runtime loops cost more than the additions themselves). */
+    template <int len>
+    static void hadamardStage (std::array<double, numLines>& x) noexcept
+    {
+        for (int b = 0; b < numLines / 2; ++b)
+        {
+            const int j = (b / len) * (2 * len) + (b % len);
+            const double a = x[(size_t) j], c = x[(size_t) (j + len)];
+            x[(size_t) j] = a + c;
+            x[(size_t) (j + len)] = a - c;
+        }
+    }
+
     /** In-place fast Walsh-Hadamard transform, normalised (orthogonal). */
     static void hadamard16 (std::array<double, numLines>& x) noexcept
     {
-        for (int len = 1; len < numLines; len <<= 1)
-            for (int i = 0; i < numLines; i += len << 1)
-                for (int j = i; j < i + len; ++j)
-                {
-                    const double a = x[(size_t) j], b = x[(size_t) (j + len)];
-                    x[(size_t) j] = a + b;
-                    x[(size_t) (j + len)] = a - b;
-                }
+        hadamardStage<1> (x);
+        hadamardStage<2> (x);
+        hadamardStage<4> (x);
+        hadamardStage<8> (x);
 
         for (auto& s : x)
             s *= 0.25;   // 1 / sqrt(16)
