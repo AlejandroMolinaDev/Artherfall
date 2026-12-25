@@ -89,6 +89,14 @@ void MultiTap::process (juce::AudioBuffer<float>& buffer, const ModContext& ctx)
     const float norm = 1.0f / std::sqrt ((float) taps) * 1.3f;
     float* x[2] = { buffer.getWritePointer (0), buffer.getWritePointer (1) };
 
+    // Per-tap pan sign and spread (constants of the tap index).
+    std::array<float, maxTaps> panSign {}, panSpread {};
+    for (int k = 0; k < maxTaps; ++k)
+    {
+        panSign[(size_t) k] = (k & 1) ? 1.0f : -1.0f;
+        panSpread[(size_t) k] = 0.5f + 0.5f * (float) k / (float) maxTaps;
+    }
+
     for (int i = 0; i < n; ++i)
     {
         const float in = 0.5f * (x[0][i] + x[1][i]);
@@ -111,7 +119,7 @@ void MultiTap::process (juce::AudioBuffer<float>& buffer, const ModContext& ctx)
                 lastTap = s;
 
             // Alternate sides; "Width" = how far each tap is panned.
-            const float pan = ((k & 1) ? 1.0f : -1.0f) * w * (0.5f + 0.5f * (float) k / (float) maxTaps);
+            const float pan = panSign[(size_t) k] * w * panSpread[(size_t) k];
             outL += s * (1.0f - pan) * 0.5f * 1.41421356f;
             outR += s * (1.0f + pan) * 0.5f * 1.41421356f;
         }
