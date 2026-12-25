@@ -79,11 +79,10 @@ private:
     std::array<dsp::DiffuserChain<double, 4>, 2> bloomDiff;
     std::array<dsp::DCBlocker<double>, 2> dcOut;
 
-    // Colour stage filters (always running; crossfaded by weight).
-    std::array<dsp::Biquad<double>, 2> darkLP, darkLowShelf;
-    std::array<dsp::Biquad<double>, 2> vintageLP1, vintageLP2;
-    std::array<dsp::Biquad<double>, 2> lofiLP1, lofiLP2;
-    std::array<dsp::Biquad<double>, 2> voidLowShelf, voidHighShelf;
+    // Colour stage filters (always running; crossfaded by weight): 8 chains of
+    // two biquads, lanes [dark, vintage, lofi, void] x [L, R].
+    enum ColorLane { laneDark = 0, laneVintage, laneLofi, laneVoid, lanesPerChannel };
+    dsp::BiquadBank<double, 8> colorStage1, colorStage2;
     std::array<double, 2> lofiHold {};
     double lofiPhase = 0.0;
     dsp::Random32 rng { 0xA7F3u };

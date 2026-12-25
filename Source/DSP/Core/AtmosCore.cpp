@@ -76,17 +76,29 @@ void AtmosCore::prepareModule()
     for (auto& dc : dcOut)
         dc.prepare (sr, 6.0);
 
-    for (int c = 0; c < 2; ++c)
     {
-        const auto k = (size_t) c;
-        darkLP[k].setLowPass (3800.0, 0.6, sr);
-        darkLowShelf[k].setLowShelf (220.0, 0.7, 2.5, sr);
-        vintageLP1[k].setLowPass (std::min (10500.0, sr * 0.45), 0.5412, sr);   // 4th-order Butterworth
-        vintageLP2[k].setLowPass (std::min (10500.0, sr * 0.45), 1.3066, sr);
-        lofiLP1[k].setLowPass (4500.0, 0.5412, sr);
-        lofiLP2[k].setLowPass (4500.0, 1.3066, sr);
-        voidLowShelf[k].setLowShelf (150.0, 0.7, 3.0, sr);
-        voidHighShelf[k].setHighShelf (3500.0, 0.7, -4.0, sr);
+        Biquad<double> darkLP, darkLowShelf, vintageLP1, vintageLP2, lofiLP1, lofiLP2, voidLowShelf, voidHighShelf;
+        darkLP.setLowPass (3800.0, 0.6, sr);
+        darkLowShelf.setLowShelf (220.0, 0.7, 2.5, sr);
+        vintageLP1.setLowPass (std::min (10500.0, sr * 0.45), 0.5412, sr);   // 4th-order Butterworth
+        vintageLP2.setLowPass (std::min (10500.0, sr * 0.45), 1.3066, sr);
+        lofiLP1.setLowPass (4500.0, 0.5412, sr);
+        lofiLP2.setLowPass (4500.0, 1.3066, sr);
+        voidLowShelf.setLowShelf (150.0, 0.7, 3.0, sr);
+        voidHighShelf.setHighShelf (3500.0, 0.7, -4.0, sr);
+
+        for (int c = 0; c < 2; ++c)
+        {
+            const int o = c * lanesPerChannel;
+            colorStage1.setLane (o + laneDark, darkLP);
+            colorStage2.setLane (o + laneDark, darkLowShelf);
+            colorStage1.setLane (o + laneVintage, vintageLP1);
+            colorStage2.setLane (o + laneVintage, vintageLP2);
+            colorStage1.setLane (o + laneLofi, lofiLP1);
+            colorStage2.setLane (o + laneLofi, lofiLP2);
+            colorStage1.setLane (o + laneVoid, voidLowShelf);
+            colorStage2.setLane (o + laneVoid, voidHighShelf);
+        }
     }
 
     envFastAtk = attackCoeff (0.005, sr);
@@ -104,10 +116,8 @@ void AtmosCore::reset()
     for (auto& d : bloomDiff) d.reset();
     for (auto& d : dcOut)     d.reset();
 
-    for (auto* arr : { &darkLP, &darkLowShelf, &vintageLP1, &vintageLP2,
-                       &lofiLP1, &lofiLP2, &voidLowShelf, &voidHighShelf })
-        for (auto& f : *arr)
-            f.reset();
+    colorStage1.reset();
+    colorStage2.reset();
 
     lofiHold = { 0.0, 0.0 };
     lofiPhase = 0.0;
@@ -275,23 +285,30 @@ void AtmosCore::processColor (double& l, double& r) noexcept
     constexpr double vinStep = 1.0 / 2048.0;   // 12-bit
     constexpr double lofiStep = 1.0 / 256.0;   // 9-bit
 
+    // Run every filter all the time so crossfading colours never clicks:
+    // the 8 two-biquad chains are processed together (vectorisable).
+    alignas (16) double in1[8] = { l, l, l, l, r, r, r, r };
+    alignas (16) double mid[8], out[8];
+    colorStage1.process (in1, mid);
+    colorStage2.process (mid, out);
+
     for (int c = 0; c < 2; ++c)
     {
         const auto k = (size_t) c;
         const double x = c == 0 ? l : r;
+        const double* chain = out + c * lanesPerChannel;
 
-        // Run every filter all the time so crossfading colours never clicks.
-        const double dark = darkLowShelf[k].process (darkLP[k].process (x));
+        const double dark = chain[laneDark];
 
-        double vin = vintageLP2[k].process (vintageLP1[k].process (x));
+        double vin = chain[laneVintage];
         vin = std::round (vin / vinStep + 0.5 * (rng.nextFloat() - rng.nextFloat())) * vinStep;
 
-        const double lofiIn = lofiLP2[k].process (lofiLP1[k].process (x));
+        const double lofiIn = chain[laneLofi];
         if (lofiTick)
             lofiHold[k] = std::round (lofiIn / lofiStep) * lofiStep;
         const double lofi = lofiHold[k];
 
-        const double vd = voidHighShelf[k].process (voidLowShelf[k].process (x));
+        const double vd = chain[laneVoid];
 
         double y = x;
         y += wDark * (dark - x);

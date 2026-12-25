@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cmath>
 #include "DspMath.h"
 
@@ -122,6 +123,12 @@ public:
     void setLowShelf (T hz, T q, T gainDb, T fs) noexcept  { design (Type::lowShelf, hz, q, gainDb, fs); }
     void setHighShelf (T hz, T q, T gainDb, T fs) noexcept { design (Type::highShelf, hz, q, gainDb, fs); }
 
+    /** Normalised coefficients (b0, b1, b2, a1, a2), e.g. to load a BiquadBank. */
+    void getCoefficients (T& cb0, T& cb1, T& cb2, T& ca1, T& ca2) const noexcept
+    {
+        cb0 = b0; cb1 = b1; cb2 = b2; ca1 = a1; ca2 = a2;
+    }
+
 private:
     enum class Type { lowPass, highPass, peak, lowShelf, highShelf };
 
@@ -181,6 +188,39 @@ private:
 
     T b0 = T (1), b1 {}, b2 {}, a1 {}, a2 {};
     T s1 {}, s2 {};
+};
+
+/**
+    N independent biquads stored structure-of-arrays, processed together
+    (one sample each). Exactly the arithmetic of Biquad::process per lane, in
+    a form the compiler can vectorise across lanes.
+*/
+template <typename T, int N>
+class BiquadBank
+{
+public:
+    void setLane (int lane, const Biquad<T>& designed) noexcept
+    {
+        const auto i = (size_t) lane;
+        designed.getCoefficients (b0[i], b1[i], b2[i], a1[i], a2[i]);
+    }
+
+    void reset() noexcept { s1.fill (T (0)); s2.fill (T (0)); }
+
+    /** y[i] = biquad_i (x[i]) for every lane. */
+    void process (const T* x, T* y) noexcept
+    {
+        for (size_t i = 0; i < (size_t) N; ++i)
+        {
+            const T yi = b0[i] * x[i] + s1[i];
+            s1[i] = flushDenormal (b1[i] * x[i] - a1[i] * yi + s2[i]);
+            s2[i] = flushDenormal (b2[i] * x[i] - a2[i] * yi);
+            y[i] = yi;
+        }
+    }
+
+private:
+    alignas (16) std::array<T, (size_t) N> b0 {}, b1 {}, b2 {}, a1 {}, a2 {}, s1 {}, s2 {};
 };
 
 /** First-order allpass  H(z) = (a + z^-1) / (1 + a z^-1). Building block of
