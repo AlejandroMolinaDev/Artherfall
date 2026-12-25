@@ -52,6 +52,49 @@ float Saturator::shape (int mode, float x) noexcept
     }
 }
 
+namespace
+{
+    /** The oversampled waveshaping loop for one curve (the mode switch is
+        resolved outside the per-sample loop). Drive and bias ramp linearly
+        over the chunk; with a constant bias the subtracted shape(b) is the
+        same value for every sample, so it is computed once. */
+    template <int mode>
+    void shapeBlock (juce::dsp::AudioBlock<float>& up, float d0, float d1, float b0, float b1) noexcept
+    {
+        const auto len = (int) up.getNumSamples();
+        const float inv = len > 0 ? 1.0f / (float) len : 0.0f;
+
+        for (size_t ch = 0; ch < up.getNumChannels(); ++ch)
+        {
+            float* x = up.getChannelPointer (ch);
+
+            if (exactlyEqual (b0, b1))
+            {
+                // b0 + (b1 - b0) * t == b0 + 0 for every t in (0, 1].
+                const float b = b0 + (b1 - b0) * 1.0f;
+                const float sb = Saturator::shape (mode, b);
+                for (int i = 0; i < len; ++i)
+                {
+                    const float t = (float) (i + 1) * inv;
+                    const float g = d0 + (d1 - d0) * t;
+                    x[i] = Saturator::shape (mode, x[i] * g + b) - sb;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < len; ++i)
+                {
+                    const float t = (float) (i + 1) * inv;
+                    const float g = d0 + (d1 - d0) * t;
+                    const float b = b0 + (b1 - b0) * t;
+                    // Subtract shape(b) so silence stays silent (no DC step on bias changes).
+                    x[i] = Saturator::shape (mode, x[i] * g + b) - Saturator::shape (mode, b);
+                }
+            }
+        }
+    }
+}
+
 void Saturator::process (juce::AudioBuffer<float>& buffer, const ModContext& ctx)
 {
     const int n = std::min (ctx.numSamples, buffer.getNumSamples());
@@ -87,20 +130,14 @@ void Saturator::process (juce::AudioBuffer<float>& buffer, const ModContext& ctx
 
     oversampler.process (block, [mode, d0, d1, b0, b1] (juce::dsp::AudioBlock<float>& up)
     {
-        const auto len = (int) up.getNumSamples();
-        const float inv = len > 0 ? 1.0f / (float) len : 0.0f;
-
-        for (size_t ch = 0; ch < up.getNumChannels(); ++ch)
+        switch (mode)
         {
-            float* x = up.getChannelPointer (ch);
-            for (int i = 0; i < len; ++i)
-            {
-                const float t = (float) (i + 1) * inv;
-                const float g = d0 + (d1 - d0) * t;
-                const float b = b0 + (b1 - b0) * t;
-                // Subtract shape(b) so silence stays silent (no DC step on bias changes).
-                x[i] = shape (mode, x[i] * g + b) - shape (mode, b);
-            }
+            case 0:  shapeBlock<0> (up, d0, d1, b0, b1); break;
+            case 1:  shapeBlock<1> (up, d0, d1, b0, b1); break;
+            case 2:  shapeBlock<2> (up, d0, d1, b0, b1); break;
+            case 3:  shapeBlock<3> (up, d0, d1, b0, b1); break;
+            case 4:  shapeBlock<4> (up, d0, d1, b0, b1); break;
+            default: shapeBlock<-1> (up, d0, d1, b0, b1); break;
         }
     });
 
