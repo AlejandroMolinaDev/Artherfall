@@ -1,0 +1,87 @@
+# AETHERFALL — Auditoría de rendimiento (CPU / memoria)
+
+Reglas de esta pasada (impuestas por el usuario):
+1. **Cero cambios visuales / de UI** (nada en `Source/GUI`, `PluginEditor`, parámetros expuestos).
+2. **Invarianza del audio**: salida idéntica, o residuo < **-120 dBFS** en un null test contra la versión original.
+   Sin cambios de topología, carácter, latencia reportada ni comportamiento de parámetros.
+3. **Tiempo real**: nada de asignaciones, locks, syscalls ni excepciones en el hilo de audio.
+
+## 1. Arquitectura del hilo de audio
+
+`AetherfallProcessor::processBlock` (JUCE 8, C++20, CMake/Ninja) → `juce::ScopedNoDenormals` (FTZ/DAZ para todo el
+bloque) → copia mono→estéreo → transporte + MIDI → trozos de control de ≤ 64 muestras (`processChunk`):
+
+1. `ParameterCache::refresh()` (≈390 cargas atómicas por trozo) y `ModulationEngine::process` (LFO, env, seq,
+   caos, analizador, matriz → valores efectivos).
+2. Copia seca retrasada por la latencia (`dryDelay`) + medidores de entrada.
+3. `InputStage` → `FXChain` (8 slots, solo/paralelo, compensación de latencia) → `AtmosCore` (FDN16 en doble
+   precisión) → copia para el analizador de espectro (AbstractFifo) → `OutputStage`.
+
+Todo el estado se reserva en `prepareToPlay` (DelayLine, buffers de módulos, Oversampling, FFT). Revisado: no hay
+`new`/`delete`/`push_back`/`std::string`/locks dentro de `process*`. La FFT de JUCE (fallback en Linux/Windows) usa
+`alloca` (32 KB) para su scratch: sin heap.
+
+## 2. Metodología de medida
+
+- **Arnés de null test** (`tests/NullTestHarness.cpp`, tag oculto `[.null]`): señal determinista (ruido blanco 1 s,
+  impulso, barrido logarítmico 20 Hz–20 kHz de 3 s, 1.5 s de cola) a través de **128 escenarios**: los 63 presets
+  de fábrica, cada uno de los 18 módulos (por defecto + 2 ajustes aleatorios con semilla), automatización del core
+  (colores, freeze, calidad, shimmer, tamaño/decay), de las etapas de entrada/salida (cada on/off y curva), de la
+  cadena (on/off, solo, paralelo, reordenaciones que cambian la latencia), MIDI + transporte, 44.1 kHz con bloques
+  irregulares (1…1024), 96 kHz y los 3 modos de calidad. Modo `record` (verifica además que dos renders sean
+  idénticos) y `compare` (residuo de pico en dBFS por escenario, falla > -120 dBFS).
+- **Coste**: el reloj del contenedor fluctúa ±25 % entre ejecuciones, así que la métrica principal son las
+  **instrucciones ejecutadas dentro de `processBlock`** (callgrind, determinista); el tiempo real es secundario.
+
+```bash
+# referencia con la versión original
+AETHERFALL_NULL_DIR=/ruta AETHERFALL_NULL_MODE=record  ./build/tests/AetherfallTests_artefacts/Release/AetherfallTests "[.null]"
+# tras cada cambio
+AETHERFALL_NULL_DIR=/ruta AETHERFALL_NULL_MODE=compare ./build/tests/AetherfallTests_artefacts/Release/AetherfallTests "[.null]"
+# perfil
+AETHERFALL_NULL_DIR=/ruta AETHERFALL_NULL_FILTER=core_only_default valgrind --tool=callgrind \
+  --toggle-collect='aetherfall::AetherfallProcessor::processBlock*' ./build/tests/.../AetherfallTests "[.null]"
+```
+
+## 3. Perfil de la versión original (instrucciones en `processBlock`, 6.5 s @ 48 kHz)
+
+| Escenario | Total | FDN16 | OutputStage | Color core | InputStage | Otros |
+|---|---|---|---|---|---|---|
+| Solo core | 2.315 G | 55 % | 11 % | 8.6 % | 5 % | core sin FDN 13 % |
+| Cadena típica (5 módulos) | 3.684 G | 47 % | 7 % | 5.4 % | 3 % | Saturator 7 %, Granular 5 %, Tape 4 % |
+| Cadena pesada (8 módulos) | 6.551 G | 27 % | 4 % | 3 % | 2 % | Spectral 19 %, PitchTracker 9 %, MultiTap 7 %, Drone 7 %, Resonator 7 % |
+
+Detalle por línea (build con `-g`): la Hadamard de 16 puntos del FDN no se desenrollaba (≈170 M instrucciones,
+7 % del total, más de la mitad en control de bucle); `DelayLine::tap` (índice enmascarado) ≈ 237 M; `flushDenormal`
+≈ 97 M; `clamp` ≈ 77 M; comprobaciones por muestra y línea del shimmer/saturación/interpolación ≈ 37 M.
+
+## 4. Hallazgos priorizados
+
+| # | Hallazgo | Tipo | Riesgo de audio | Prioridad |
+|---|---|---|---|---|
+| 1 | FDN16: Hadamard con bucles en tiempo de ejecución | control de bucle | ninguno (mismas operaciones) | **Alta** |
+| 2 | FDN16: por línea y muestra se reevalúan ramas invariantes (`linear`, shimmer, saturación), índices de los 4 taps cúbicos calculados por separado, signos ±1 multiplicados | cálculo redundante / ramas | ninguno | **Alta** |
+| 3 | FDN16: estructura AoS (16 DelayLine + filtros separados) impide vectorizar la aritmética por línea (rampas, fasores, all-pass, shelves) | vectorización | ninguno si se conserva el orden de operaciones | Media (cambio grande) |
+| 4 | OutputStage: `log10` + `pow` del ducker y `pow` del glue por muestra aunque estén apagados (multiplicados por 0) | cálculo muerto | ninguno (resultado exacto 1) | **Alta** |
+| 5 | Color del core: 16 biquads double por muestra aunque el color sea Clean (necesarios para cambios sin clic) | vectorización | ninguno si se conserva el orden | Media |
+| 6 | PitchTracker (Drone / analizador): diferencia YIN = reducción serie en double (limitada por latencia) | dependencias | ninguno con acumuladores independientes por tau | Media |
+| 7 | Saturator: `shape(mode, bias)` (exp/sin según modo) recalculado por muestra con bias constante | cálculo redundante | ninguno | Media |
+| 8 | StereoEngine: cos/sin de pan y orbit calculados dos veces por muestra (ruta completa y ruta de agudos) | cálculo redundante | ninguno | Baja-media |
+| 9 | Spectral: ventana de análisis con índice módulo por muestra de la trama; FFT fallback de JUCE hace FFT compleja de tamaño n para entrada real | memoria / algoritmo | FFT distinta = redondeo distinto (no bit-exacto) | Baja |
+| 10 | Granular: recorre los 64 granos por muestra aunque haya pocos activos | ramas | ninguno si se conserva el orden de suma | Baja |
+| 11 | Denormales: `ScopedNoDenormals` cubre todo `processBlock`; `flushDenormal` (umbral 1e-15) además en lazos | — | quitarlo cambia el audio (< -200 dB) pero no es bit-exacto | No se toca |
+| 12 | `setLatencySamples` se llama desde el hilo de audio cuando cambia la latencia (Spectral añadido/quitado); en VST3 JUCE lo encamina con `AsyncUpdater` (lock + post de mensaje) | tiempo real | ninguno de audio, pero toca la interacción con el host | Pendiente (requiere decisión) |
+
+Descartados por la regla de invarianza: saltarse filtros cuando su mezcla es 0 (color del core, HPF/LPF, bass mono,
+difusores bloom): su estado debe seguir corriendo para que activarlos no cambie el audio ni haga clic; aproximar
+`exp`/`sin`/`pow` en los saturadores; cambiar la FFT.
+
+## 5. Resultados (Fase 2)
+
+Cada cambio: compilar, null test de los 128 escenarios, medir instrucciones; se conserva solo si es exacto (o
+< -120 dBFS) y mejora de forma medible.
+
+| # | Cambio | Null test | Instr. solo core | Instr. cadena típica | Commit |
+|---|---|---|---|---|---|
+| O1 | OutputStage sin log10/pow muertos | 128/128 bit-exactos | -2.98 % | -1.76 % | 8369a6b |
+| O2a | Hadamard desenrollada | 128/128 bit-exactos | -6.7 % | -4.1 % | de86238 |
