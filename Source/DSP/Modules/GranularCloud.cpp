@@ -1,4 +1,5 @@
 #include "GranularCloud.h"
+#include <bit>
 #include "DSP/Utils/DspMath.h"
 
 namespace aetherfall
@@ -41,6 +42,7 @@ void GranularCloud::reset()
     writePos = 0;
     for (auto& g : grains)
         g.active = false;
+    activeMask = 0;
     samplesToNext = 0.0;
     primed = false;
 }
@@ -67,8 +69,9 @@ void GranularCloud::spawnGrain (const ModContext& ctx)
     // Eco quality: at most 32 simultaneous grains.
     const int voiceLimit = ctx.getChoice (PID::GlobQuality) == 0 ? maxGrains / 2 : maxGrains;
     Grain* g = nullptr;
+    int slot = -1;
     for (int i = 0; i < voiceLimit; ++i)
-        if (! grains[(size_t) i].active) { g = &grains[(size_t) i]; break; }
+        if (! grains[(size_t) i].active) { g = &grains[(size_t) i]; slot = i; break; }
 
     if (g == nullptr)
         return;   // all 64 voices busy
@@ -133,6 +136,7 @@ void GranularCloud::spawnGrain (const ModContext& ctx)
     const float theta = (pan + 1.0f) * (float) (pi * 0.25);
 
     g->active = true;
+    activeMask |= std::uint64_t (1) << slot;
     g->pos = pos;
     g->inc = ratio;
     g->length = length;
@@ -181,12 +185,12 @@ void GranularCloud::process (juce::AudioBuffer<float>& io, const ModContext& ctx
             samplesToNext += sr / density * (0.7 + 0.6 * (double) rng.nextFloat());
         }
 
-        // --- Render active grains.
+        // --- Render active grains (ascending index, as a full scan would).
         float outL = 0.0f, outR = 0.0f;
-        for (auto& g : grains)
+        for (std::uint64_t pending = activeMask; pending != 0; pending &= pending - 1)
         {
-            if (! g.active)
-                continue;
+            const int k = std::countr_zero (pending);
+            auto& g = grains[(size_t) k];
 
             const float w = window (windowType, (float) g.age / (float) g.length);
 
@@ -204,7 +208,10 @@ void GranularCloud::process (juce::AudioBuffer<float>& io, const ModContext& ctx
             else if (g.pos < 0.0)             g.pos += (double) (mask + 1);
 
             if (++g.age >= g.length)
+            {
                 g.active = false;
+                activeMask &= ~(std::uint64_t (1) << k);
+            }
         }
 
         const float nrm = norm.next();

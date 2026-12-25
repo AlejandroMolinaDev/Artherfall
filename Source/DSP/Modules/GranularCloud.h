@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <vector>
 #include "DSP/Chain/IModule.h"
 #include "DSP/Utils/Random.h"
@@ -65,6 +66,7 @@ private:
     std::array<std::vector<float>, 3> windows;   // Hann, Tukey, Triangle
 
     std::array<Grain, maxGrains> grains {};
+    std::uint64_t activeMask = 0;   // bit k set <=> grains[k].active (render loop visits only these)
     double samplesToNext = 0.0;
     dsp::Random32 rng { 0x6A11u };
 
